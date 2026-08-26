@@ -1,0 +1,5 @@
+# 采集器只用标准库（urllib/sqlite3/json）；以下为分析、富途与测试依赖
+pandas>=2.0
+numpy>=1.24
+futu-api>=10.10      # 仅 7709.HK 盘口需要；不采港股可省略
+pytest>=8.0          # 开发依赖
