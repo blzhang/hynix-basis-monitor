@@ -189,3 +189,30 @@ def test_at_time_of_day取锚定时刻而非当日最后():
     s = pd.Series([1.0, 2.0, 3.0], index=idx)
     got = A._at_time_of_day(s, A.KRX_CLOSE_MIN)
     assert got["2026-08-25"] == 2.0        # 不是 3.0
+
+
+def test_regress_beta_给出标准误():
+    """只报点估计会让结论随时间范围翻转：实测 8h 窗口 β₂=0.50、
+    14d 窗口 β₂=0.003，差别全在 r_fx 的变异量上。必须报标准误。"""
+    rng = np.random.default_rng(7)
+    r_krw = rng.normal(0, 0.01, 500)
+    r_fx = rng.normal(0, 0.003, 500)
+    noise = rng.normal(0, 0.0005, 500)
+    w = pd.DataFrame({"r_7709_K": 2 * r_krw + noise,
+                      "r_hynix_krw_K": r_krw, "r_fx": r_fx})
+    out = A.regress_beta(w, regime=None)
+    assert out["se_beta1"] is not None and out["se_beta1"] > 0
+    assert out["se_beta2"] is not None and out["se_beta2"] > 0
+    # 真值 β₂=0 应落在 2σ 内
+    assert abs(out["beta2"]) < 2 * out["se_beta2"]
+
+
+def test_r_fx几乎不动时beta2标准误很大():
+    """识别不出来就要在标准误上体现出来，而不是给一个自信的错数。"""
+    rng = np.random.default_rng(8)
+    r_krw = rng.normal(0, 0.01, 300)
+    tiny_fx = rng.normal(0, 1e-6, 300)          # 汇率几乎不动
+    w = pd.DataFrame({"r_7709_K": 2 * r_krw + rng.normal(0, 5e-4, 300),
+                      "r_hynix_krw_K": r_krw, "r_fx": tiny_fx})
+    out = A.regress_beta(w, regime=None)
+    assert out["se_beta2"] > 10 * out["se_beta1"]

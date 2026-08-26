@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>7709.HK 基差监控 · SK 海力士 2x</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>7709.HK vs SK 海力士 正股基差</h1>
+    <div class="sub">
+      <span class="live" id="live"></span><span id="status">加载中…</span>
+    </div>
+  </header>
+
+  <div class="verdict" id="verdict">
+    <div id="verdict-main">正在读取回归结果…</div>
+    <div class="why" id="verdict-why"></div>
+  </div>
+
+  <div class="cards" id="cards"></div>
+
+  <div class="bar">
+    <span class="ctl">
+      <span class="barlab">日基准</span>
+      <span class="seg" id="seg-base">
+        <button data-v="K" class="on">韩国日对齐</button>
+        <button data-v="O">各自官方昨收</button>
+      </span>
+    </span>
+    <span class="ctl">
+      <span class="barlab">汇率口径</span>
+      <span class="seg" id="seg-ccy">
+        <button data-v="krw" class="on">KRW</button>
+        <button data-v="hkd">HKD</button>
+      </span>
+    </span>
+    <span class="ctl">
+      <span class="barlab">名义</span>
+      <span class="seg" id="seg-notional"></span>
+    </span>
+    <span class="ctl">
+      <span class="barlab">范围</span>
+      <span class="seg" id="seg-range">
+        <button data-v="recent" class="on">最近 8 小时</button>
+        <button data-v="long">最近 14 天</button>
+      </span>
+    </span>
+  </div>
+
+  <h2>基差与成本带<span class="hint">basis = 1e4 × (r₇₇₀₉ − 2 × r正股)</span></h2>
+  <div class="chart" id="c-basis"></div>
+  <div class="legend" id="lg-basis"></div>
+  <div class="note" id="note-basis"></div>
+
+  <h2>两条腿的日内收益<span class="hint">r₇₇₀₉ 与 2 × r正股 叠图，贴合即跟踪良好</span></h2>
+  <div class="chart" id="c-legs"></div>
+  <div class="legend" id="lg-legs"></div>
+
+  <h2>裸奔段漂移 vs 次日韩国跳空<span class="hint">正股收盘后 7709 独自交易的 1.5 小时，是否在为次日定价</span></h2>
+  <div class="chart" id="c-solo"></div>
+  <div class="legend">
+    <span><span class="sw" style="background:var(--accent)"></span>每点 = 一个交易日</span>
+    <span>横轴：7709 在 14:30→16:00 HKT 的涨跌（%）</span>
+    <span>纵轴：正股次一交易日涨跌（%）</span>
+  </div>
+  <div class="note" id="note-solo"></div>
+
+  <h2>分口径统计<span class="hint">仅双开时段；其余时段总有一条腿是冻结值</span></h2>
+  <div class="tablewrap"><table id="t-stats"></table></div>
+
+  <h2>分时段统计<span class="hint">两条腿的交易日错位 1.5 小时</span></h2>
+  <div class="tablewrap"><table id="t-regime"></table></div>
+
+  <h2>富途费率下的往返成本<span class="hint">费率是输入参数不是测量值，以券商账单为准</span></h2>
+  <div class="tablewrap"><table id="t-costs"></table></div>
+  <div class="note">
+    港股腿 7709 是 ETP，<b>免印花税</b>（已由 HKEX《List of Securities》核对）。
+    韩股腿卖出加征 <b>0.2% 证券交易税</b>，且对冲 1 元 7709 需要 2 元正股名义，
+    该税被杠杆放大成 40bps —— 这是双腿跨市场套利不可行的主因。
+  </div>
+
+  <footer>
+    <div><b>已知限制</b></div>
+    <ol>
+      <li>正股走 Naver 非官方接口（富途 OpenAPI 不提供韩股行情），可能变更或封 IP；失败记 error 不停机。</li>
+      <li>回补段（虚线）来自 Yahoo 1 分钟成交收盘，自采段来自富途 10 秒盘口中价，分辨率与价格类型都不同。回补段的 σ 含时间戳错配噪声，应视为上界。</li>
+      <li>口径 K 的锚点需要 7709 在 14:30 HKT 的价，只有 1 分钟线覆盖的最近约 7 天加自采期才有；更早的日线区间只能用口径 O。</li>
+      <li>成本参数为输入而非测量，阶梯式平台费取决于当月单数。</li>
+      <li>7709 上市于 2025-10-16，长周期样本天然有限。</li>
+      <li>日内汇率用 Yahoo 中间价，与产品实际结算所用的定盘汇率不同。</li>
+      <li>韩国对个人投资者的做空限制未核实，双腿口径的结论仅基于费率。</li>
+      <li>7709 最小变动 0.02 HKD ≈ 5.2bps，比这更细的价差结构观测不到。</li>
+    </ol>
+    <div style="margin-top:9px">
+      源码 <a href="https://github.com/blzhang/hynix-basis-monitor">blzhang/hynix-basis-monitor</a>
+      · 姊妹项目 <a href="https://github.com/blzhang/gold-basis-monitor">gold-basis-monitor</a>
+    </div>
+  </footer>
+
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

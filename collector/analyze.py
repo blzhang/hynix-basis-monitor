@@ -72,7 +72,8 @@ def regress_beta(w: pd.DataFrame, regime: str | None = "both") -> dict:
     把它们喂进回归等于用陈旧价拟合，β 会被严重压低。
     """
     cols = ["r_7709_K", "r_hynix_krw_K", "r_fx"]
-    none = {"alpha": None, "beta1": None, "beta2": None, "r2": None, "n": 0}
+    none = {"alpha": None, "beta1": None, "beta2": None, "r2": None, "n": 0,
+            "se_alpha": None, "se_beta1": None, "se_beta2": None}
     if not set(cols) <= set(w.columns):
         return none
     if regime is not None and "regime" in w.columns:
@@ -85,9 +86,23 @@ def regress_beta(w: pd.DataFrame, regime: str | None = "both") -> dict:
     coef, *_ = np.linalg.lstsq(X, y, rcond=None)
     resid = y - X @ coef
     ss_tot = float(((y - y.mean()) ** 2).sum())
-    r2 = 1 - float((resid ** 2).sum()) / ss_tot if ss_tot > 0 else None
+    rss = float((resid ** 2).sum())
+    r2 = 1 - rss / ss_tot if ss_tot > 0 else None
+
+    # 标准误。没有它就没法判断 β₂ 是"真的等于 0"还是"根本估不准"——
+    # 实测 8 小时窗口 r_fx 几乎不动，β₂ 点估计会乱跳到 0.5，
+    # 而 14 天窗口是 0.003。只报点估计会让结论随时间范围翻转。
+    se = [None, None, None]
+    dof = len(d) - X.shape[1]
+    if dof > 0:
+        try:
+            cov = np.linalg.inv(X.T @ X) * (rss / dof)
+            se = [float(np.sqrt(max(v, 0))) for v in np.diag(cov)]
+        except np.linalg.LinAlgError:
+            pass
     return {"alpha": float(coef[0]), "beta1": float(coef[1]),
-            "beta2": float(coef[2]), "r2": r2, "n": int(len(d))}
+            "beta2": float(coef[2]), "r2": r2, "n": int(len(d)),
+            "se_alpha": se[0], "se_beta1": se[1], "se_beta2": se[2]}
 
 
 def depth_executable(depth5, notional_hkd: float) -> dict:
@@ -547,9 +562,14 @@ def report(db: str = DB_PATH, since: str | None = None,
         print(f"  n={b['n']}  α={b['alpha']:+.5f}  β₁={b['beta1']:.3f}  "
               f"β₂={b['beta2']:+.3f}  R²={b['r2']:.4f}")
         print(f"  → 杠杆倍数实测 {b['beta1']:.2f}（名义 {LEVERAGE}）")
-        hedged = abs(b["beta2"]) < 0.3
-        print(f"  → 汇率敞口 β₂={b['beta2']:+.2f}："
-              + ("产品对冲了汇率" if hedged else "存在裸汇率敞口"))
+        se2 = b.get("se_beta2")
+        if se2:
+            print(f"  → 杠杆 β₁ = {b['beta1']:.3f} ± {b['se_beta1']:.3f} (1σ)")
+            print(f"  → 汇率 β₂ = {b['beta2']:+.3f} ± {se2:.3f} (1σ)：" + (
+                "与 0 无显著差异 → 产品对冲了汇率" if abs(b["beta2"]) < 2 * se2
+                else "显著非零 → 存在裸汇率敞口"))
+        else:
+            print(f"  → 汇率敞口 β₂={b['beta2']:+.3f}（标准误不可得，勿据此下结论）")
 
     if "regime" in w.columns and "basis_K_krw" in w.columns:
         print("\n【3. 按时段分组 basis_K_krw (bps)】两条腿交易日错位 1.5h")
