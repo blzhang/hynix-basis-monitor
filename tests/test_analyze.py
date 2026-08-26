@@ -216,3 +216,41 @@ def test_r_fx几乎不动时beta2标准误很大():
                       "r_hynix_krw_K": r_krw, "r_fx": tiny_fx})
     out = A.regress_beta(w, regime=None)
     assert out["se_beta2"] > 10 * out["se_beta1"]
+
+
+def test_load_live_age表稀疏时不崩(tmp_path):
+    """pivot_table 丢掉 age_sec 全 NULL 的行 → age 与 wide 行数不等。
+
+    富途盘口三源没有 source_ts 却是每轮必采的，Naver 有 source_ts 但
+    韩国休市时降频到 1/6。生产环境实测报
+    ValueError: Length mismatch: Expected axis has 2 elements, new values have 11。
+    """
+    import time
+    from collector import store
+
+    db = str(tmp_path / "live.db")
+    conn = store.connect(db)
+    store.init_db(conn)
+
+    class R:
+        def __init__(self, source, value, ccy, source_ts=None):
+            self.source, self.value, self.ccy = source, value, ccy
+            self.source_ts, self.meta, self.error = source_ts, {}, None
+
+    base = int(time.time()) // 10 * 10 - 600
+    for i in range(12):
+        slot = base + i * 10
+        rows = [R("futu_7709_bid", 38.44, "HKD_PER_SHARE"),      # 无 source_ts
+                R("futu_7709_ask", 38.46, "HKD_PER_SHARE"),
+                R("futu_7709_prev_close", 37.24, "HKD_PER_SHARE")]
+        if i % 6 == 0:                                            # 有 source_ts，稀疏
+            rows.append(R("naver_hynix_last", 1_700_000.0, "KRW_PER_SHARE",
+                          source_ts=slot - 1))
+        store.write_readings(conn, slot, rows)
+    conn.close()
+
+    w, ticks = A.load_live(db)          # 修复前这里抛 ValueError
+    assert len(w) == 12
+    assert w["mid_7709"].notna().all()
+    assert "hynix_age_raw" in w.columns
+    assert w["hynix_age_raw"].notna().sum() == 2      # 只有 i=0,6 两格有

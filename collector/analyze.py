@@ -286,8 +286,14 @@ def load_live(db: str, since: str | None = None) -> tuple[pd.DataFrame, pd.DataF
                           aggfunc="last")
     age = ok.pivot_table(index="slot_ts", columns="source", values="age_sec",
                          aggfunc="last")
-    wide.index = pd.to_datetime(wide.index, unit="s", utc=True).tz_convert(HKT)
-    age.index = wide.index
+    # pivot_table 会丢掉值全为 NaN 的整行。富途盘口三个源没有 source_ts
+    # （age_sec 恒为 NULL），而它们才是每轮必采的源，于是 age 的行数远少于 wide。
+    # 直接 age.index = wide.index 会 ValueError: Length mismatch。
+    # 必须按 slot_ts 对齐后再转 DatetimeIndex。
+    age = age.reindex(wide.index)
+    idx = pd.to_datetime(wide.index, unit="s", utc=True).tz_convert(HKT)
+    wide.index = idx
+    age.index = idx
 
     w = pd.DataFrame(index=wide.index)
     if {"futu_7709_bid", "futu_7709_ask"} <= set(wide.columns):
