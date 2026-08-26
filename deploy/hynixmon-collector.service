@@ -1,0 +1,22 @@
+[Unit]
+Description=Hynix basis monitor collector (7709.HK vs 000660.KS)
+After=network-online.target goldmon-opend.service
+Wants=network-online.target
+# 复用 goldmon 的 OpenD 实例，不新起——auto_hold_quote_right=1 会让两端互抢行情权限
+Requires=goldmon-opend.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hynixmon
+Environment=HYNIXMON_DB=/opt/hynixmon/data/hynixmon.db
+Environment=PYTHONPATH=/opt/hynixmon
+# futu-api 需要 HOME 定位日志目录，systemd 默认不传
+Environment=HOME=/root
+ExecStart=/opt/hynixmon/venv/bin/python -m collector.collect
+Restart=always
+RestartSec=15
+StandardOutput=append:/opt/hynixmon/data/collector.log
+StandardError=append:/opt/hynixmon/data/collector.log
+
+[Install]
+WantedBy=multi-user.target

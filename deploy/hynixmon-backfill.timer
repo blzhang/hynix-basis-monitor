@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily incremental backfill for hynix basis monitor
+
+[Timer]
+# 09:30 UTC = 17:30 HKT，港韩两市都已收盘，日线已定稿
+OnCalendar=*-*-* 09:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

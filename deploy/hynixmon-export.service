@@ -1,0 +1,19 @@
+[Unit]
+Description=Hynix basis monitor web exporter (daemon)
+After=hynixmon-collector.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hynixmon
+Environment=HYNIXMON_DB=/opt/hynixmon/data/hynixmon.db
+Environment=HYNIXMON_WEB=/var/www/shadowjacob.shop/7709
+Environment=PYTHONPATH=/opt/hynixmon
+Environment=HOME=/root
+ExecStart=/opt/hynixmon/venv/bin/python -m collector.export_web --daemon --every=10
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/hynixmon/data/export.log
+StandardError=append:/opt/hynixmon/data/export.log
+
+[Install]
+WantedBy=multi-user.target

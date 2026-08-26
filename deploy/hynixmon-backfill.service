@@ -1,0 +1,12 @@
+[Unit]
+Description=Hynix basis monitor incremental backfill (Yahoo)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/hynixmon
+Environment=HYNIXMON_DB=/opt/hynixmon/data/hynixmon.db
+Environment=PYTHONPATH=/opt/hynixmon
+Environment=HOME=/root
+ExecStart=/opt/hynixmon/venv/bin/python -m collector.backfill
+StandardOutput=append:/opt/hynixmon/data/backfill.log
+StandardError=append:/opt/hynixmon/data/backfill.log

@@ -1,0 +1,11 @@
+# 页面是纯静态文件，站点 root 下有 7709/ 目录即可被现有 catch-all 命中。
+# 但 data*.json 每 10 秒变一次，必须显式禁缓存——
+# 站点上的 00-static-compression.conf 可能对 json 设了长缓存，部署时须核对。
+location ~ ^/7709/data.*\.json$ {
+    root /var/www/YOUR_SITE;
+    add_header Cache-Control "no-store" always;
+}
+
+# ES module（app.js / chart.js）必须以 text/javascript 送出，
+# 否则浏览器会因 MIME 类型拒绝执行 type="module" 脚本。
+# nginx 默认 mime.types 已包含 .js，此处仅作提醒。
