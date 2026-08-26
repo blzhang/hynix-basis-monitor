@@ -94,6 +94,7 @@ function renderBasis(d) {
     series: [{ label: label[0], color: label[1], data }],
     band: band ? { lo: -band.single_bps, hi: band.single_bps } : null,
     regime: d.regime,
+    spans: d.origin_spans,
     dec: 0,
     unit: ' bps',
     zero: true,
@@ -104,7 +105,9 @@ function renderBasis(d) {
     + (band ? `<span><span class="sw" style="background:var(--band)"></span>`
       + `往返成本带 ±${band.single_bps.toFixed(1)}bps</span>` : '')
     + `<span><span class="sw" style="background:var(--shade-solo)"></span>裸奔段 14:30–16:00</span>`
-    + `<span><span class="sw" style="background:var(--shade-pre)"></span>正股开/7709 未开</span>`;
+    + `<span><span class="sw" style="background:var(--shade-pre)"></span>正股开/7709 未开</span>`
+    + `<span><svg width="22" height="8" style="vertical-align:-1px"><line x1="0" y1="4" x2="22" y2="4"`
+    + ` stroke="var(--dim)" stroke-width="1.6" stroke-dasharray="4 3"/></svg> 虚线 = Yahoo 回补</span>`;
 
   const spans = d.origin_spans || [];
   const yahoo = spans.filter((s) => s.origin && s.origin.startsWith('yahoo'))
@@ -132,6 +135,7 @@ function renderLegs(d) {
       { label: `${lev} × 正股日内收益`, color: '#f59e0b', data: b },
     ],
     regime: d.regime,
+    spans: d.origin_spans,
     dec: 1,
     unit: '%',
     zero: true,

@@ -69,6 +69,7 @@ const REGIME_SHADE = {
  *   series: [{label, color, data: (number|null)[], dashed?}]
  *   band?: {lo, hi, label}           水平成本带
  *   regime?: string[]                逐点时段标签，用于竖向底纹
+ *   spans?: [{origin, from, to}]     数据来源区间；origin 以 yahoo 开头的画虚线
  *   dec?: number                     Y 轴小数位
  *   unit?: string
  *   zero?: boolean                   是否强制包含 0 线
@@ -163,21 +164,44 @@ export function drawLine(host, cfg) {
       + ` fill="var(--dim)">${fmtTime(ts, tspan)}</text>`);
   }
 
-  // 曲线：null 断线不连
+  // 逐点标出是否为回补数据。回补是 Yahoo 1 分钟成交收盘、自采是富途 10 秒
+  // 盘口中价，分辨率与价格类型都不同，必须在图上可分辨，不能只写在说明里。
+  const isBackfill = new Array(t.length).fill(false);
+  if (cfg.spans && cfg.spans.length) {
+    for (const sp of cfg.spans) {
+      if (!sp.origin || !sp.origin.startsWith('yahoo')) continue;
+      for (let i = 0; i < t.length; i++) {
+        if (t[i] >= sp.from && t[i] <= sp.to) isBackfill[i] = true;
+      }
+    }
+  }
+
+  // 曲线：null 断线不连；来源切换处断开另起一段，回补段画虚线
   for (const s of series) {
-    let d = '', pen = false;
+    let d = '', pen = false, mode = null;
+    const flush = () => {
+      if (d) {
+        g.push(`<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6"`
+          + ` stroke-linejoin="round" stroke-linecap="round"`
+          + (mode || s.dashed ? ' stroke-dasharray="4 3"' : '')
+          + (mode ? ' opacity="0.85"' : '') + '/>');
+      }
+      d = '';
+    };
     for (let i = 0; i < t.length; i++) {
       const v = s.data[i];
-      if (v == null || !isFinite(v)) { pen = false; continue; }
-      const cmd = pen ? 'L' : 'M';
-      d += `${cmd}${X(t[i]).toFixed(1)},${Y(v).toFixed(1)}`;
+      if (v == null || !isFinite(v)) { flush(); pen = false; continue; }
+      if (mode !== null && isBackfill[i] !== mode) {
+        // 来源切换：先把上一段连到当前点，保证曲线不断口，再起新段
+        d += `L${X(t[i]).toFixed(1)},${Y(v).toFixed(1)}`;
+        flush();
+        pen = false;
+      }
+      mode = isBackfill[i];
+      d += `${pen ? 'L' : 'M'}${X(t[i]).toFixed(1)},${Y(v).toFixed(1)}`;
       pen = true;
     }
-    if (d) {
-      g.push(`<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6"`
-        + ` stroke-linejoin="round" stroke-linecap="round"`
-        + (s.dashed ? ' stroke-dasharray="4 3"' : '') + '/>');
-    }
+    flush();
   }
 
   g.push(`<line class="cursor" x1="0" y1="${L.MT}" x2="0" y2="${L.MT + PH}"`
