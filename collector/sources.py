@@ -29,6 +29,7 @@ CODE_7709 = "HK.07709"      # 富途代码
 SYM_7709 = "7709.HK"        # Yahoo 代码
 SYM_HYNIX = "000660.KS"     # Yahoo 代码
 SYM_USDKRW = "USDKRW=X"     # Yahoo 代码
+SYM_USDHKD = "USDHKD=X"     # Yahoo 代码，仅回补用（实时走 frankfurter）
 NAVER_HYNIX = "000660"      # Naver 代码
 
 # 单位标签
