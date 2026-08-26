@@ -41,6 +41,7 @@ HKD_USD = "HKD_PER_USD"
 # Naver 涨跌方向 code：1=상한 2=상승 3=보합 4=하한 5=하락
 _RISING = {"1", "2"}
 _FALLING = {"4", "5"}
+_FLAT = {"3"}
 
 
 @dataclass
@@ -96,8 +97,16 @@ def parse_naver(payload: dict) -> list[Reading]:
             prev = last - chg
         elif code in _FALLING:
             prev = last + chg
-        else:
+        elif code in _FLAT:
             prev = last                          # 보합（持平）
+        else:
+            # Naver 改码表就会走到这里。不能默默当持平：那样 prev=last、
+            # r_hynix 恒为 0，basis 直接等于 r_7709，而 error 是 None，
+            # 页面上一点提示都没有。宁可整条读数报错。
+            return [Reading(source="naver_hynix_last",
+                            error=f"unknown_direction_code:{code!r}"),
+                    Reading(source="naver_hynix_prev_close",
+                            error=f"unknown_direction_code:{code!r}")]
 
         src_ts = None
         if d.get("localTradedAt"):

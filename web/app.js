@@ -1,4 +1,4 @@
-import { drawLine, drawScatter, bindResponsive } from './chart.js';
+import { drawLine, drawScatter, bindResponsive, fmtHKT } from './chart.js';
 
 const REFRESH_MS = 10_000;
 
@@ -44,20 +44,26 @@ function renderVerdict(d) {
   const se1 = b.se_beta1, se2 = b.se_beta2;
   const pm = (v, se, n = 3) =>
     `${v >= 0 ? '+' : ''}${v.toFixed(n)}${se ? ` ± ${se.toFixed(n)}` : ''}`;
-  const decided = se2 != null;
-  const hedged = decided ? Math.abs(b.beta2) < 2 * se2 : Math.abs(b.beta2) < 0.3;
+  const ident = b.fx_identified === true;
+  const hedged = ident && se2 != null && Math.abs(b.beta2) < 2 * se2;
+  const fxVerdict = !ident ? '汇率敞口尚不可识别'
+                           : (hedged ? '产品对冲了汇率' : '存在裸汇率敞口');
   $('verdict-main').innerHTML =
     `实测 <b>β₁ = ${pm(b.beta1, se1)}</b>（名义杠杆 ${d.leverage}）、`
     + `<b>β₂ = ${pm(b.beta2, se2)}</b>（汇率敞口）、`
     + `R² = ${b.r2 == null ? '—' : b.r2.toFixed(4)}　→　`
-    + `<b>${hedged ? '产品对冲了汇率' : '存在裸汇率敞口'}</b>`;
+    + `杠杆倍数已确认，<b>${fxVerdict}</b>`;
   $('verdict-why').innerHTML =
-    `回归式 r₇₇₀₉ = α + β₁·r正股(KRW) + β₂·r汇率，仅用双开时段，`
-    + `固定取最近 ${b.window_days ?? 14} 天窗口 n=${b.n}（±为 1σ 标准误）。`
-    + `CSOP 官网 WAF 403 取不到招募书，改用回归直接测量——`
-    + `${hedged ? 'β₂ 与 0 无显著差异，说明汇率已被对冲，因此 KRW 口径才是正确口径。'
-              : 'β₂ 显著非零，HKD 口径才反映真实敞口。'}`
-    + ` 短窗口下 r汇率 变异极小、与 r正股 共线，β₂ 估不准，故此处不随上方时间范围变化。`;
+    `回归式 r₇₇₀₉ = α + β₁·r正股(KRW) + β₂·r汇率，仅用双开且两腿新鲜的行，`
+    + `固定取最近 ${b.window_days ?? 14} 天窗口 n=${b.n}，`
+    + `标准误<b>按交易日聚类</b>（G=${b.n_days ?? '?'} 天）——日内残差自相关极强，`
+    + `把上千个点当独立样本会把 σ 压到真实值的 1/5。`
+    + (ident
+        ? `β₂ ${hedged ? '与 0 无显著差异，说明汇率已被对冲，因此 KRW 口径才是正确口径。'
+                       : '显著非零，HKD 口径才反映真实敞口。'}`
+        : `β₁ 由<b>日内</b>变异识别，样本充足；但 r汇率 的变异几乎全部来自<b>跨日</b>，`
+          + `β₂ 的有效样本量是交易日数而不是数据点数 —— 目前只有 ${b.n_days ?? '?'} 天，`
+          + `不足以判断产品是否对冲汇率。继续采集，满 ${b.min_days_for_fx ?? 20} 个交易日后此处会给出结论。`);
 }
 
 function renderCards(d) {
@@ -158,8 +164,9 @@ function renderSolo(d) {
     `共 ${rows.length} 个成对样本。最极端一天 <b>${big.date}</b>：`
     + `韩国收盘后 7709 独自 ${big.drift > 0 ? '涨' : '跌'} <b>${Math.abs(big.drift).toFixed(2)}%</b>`
     + `（隐含正股 ${(big.drift / (d.leverage || 2)).toFixed(2)}%），`
-    + `次一交易日正股实际 <b>${big.next_gap > 0 ? '+' : ''}${big.next_gap.toFixed(2)}%</b>。`
-    + `样本量还很小，回归线仅供看形态。`;
+    + `次一交易日正股<b>开盘跳空 ${big.next_gap > 0 ? '+' : ''}${big.next_gap.toFixed(2)}%</b>`
+    + (big.next_close == null ? '' : `（当日收盘 ${big.next_close > 0 ? '+' : ''}${big.next_close.toFixed(2)}%）`)
+    + `。样本量还很小，回归线仅供看形态。`;
 }
 
 function renderTables(d) {
@@ -246,13 +253,13 @@ async function switchRange() {
 function updateStatus() {
   const d = cur();
   if (!d) return;
-  const age = Date.now() / 1000 - d.updated;
-  $('live').classList.toggle('on', age < 120);
-  const t = new Date(d.updated * 1000);
-  const p = (n) => String(n).padStart(2, '0');
+  // 指示灯反映的是数据管道活没活，始终看高频刷新的 recent。
+  // 看 cur() 的话，切到"最近 14 天"后 data_long 不再刷新，灯 120 秒必红。
+  const pulse = state.data.recent || d;
+  $('live').classList.toggle('on', Date.now() / 1000 - pulse.updated < 120);
   $('status').textContent =
     `7709.HK 南方东英 SK 海力士每日杠杆最多 2x　vs　000660.KS SK hynix（KOSPI）`
-    + `　·　更新于 ${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}`
+    + `　·　更新于 ${fmtHKT(d.updated, 'full').slice(-8)} HKT`
     + `　·　${d.full_res ? '全分辨率' : '1 分钟降采样'}　·　${d.n_slots} 点`;
 }
 

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
 import os
@@ -26,7 +27,9 @@ RECENT_H = 8         # 全分辨率窗口（小时）
 # 短窗口必须多加载几天才能算出口径锚点：锚点汇率取的是"锚定日 14:30 HKT
 # 那一刻"的值，只加载 8 小时的话锚定日根本不在窗口里，ref_fx_K 会全是 NaN，
 # β 回归直接拿不到样本。加载宽、切片窄。
-LOAD_PAD_H = 96      # 覆盖周末 + 1 天假期
+# 必须 > analyze.MAX_REF_GAP_DAYS，否则锚定日落在加载窗口外，
+# ref_fx_K 全 NaN → β 回归静默 n=0，页面只显示"样本不足"而不报错。
+LOAD_PAD_H = 24 * (A.MAX_REF_GAP_DAYS + 3)
 LONG_D = 14          # 长周期窗口（天）
 LONG_RULE = "1min"   # 长周期降采样粒度
 
@@ -138,16 +141,26 @@ def solo_scatter(refs: pd.DataFrame) -> list[dict]:
 
     k = col("7709.HK", "hk_at_krx_close")
     o = col("7709.HK", "hkex_close")
-    kr = col("000660.KS", "krx_close").dropna().sort_index()
+    kr_c = col("000660.KS", "krx_close").dropna().sort_index()
+    kr_o = col("000660.KS", "krx_open").dropna().sort_index()
     out = []
     for d in sorted(set(k.dropna().index) & set(o.dropna().index)):
         drift = float(o[d]) / float(k[d]) - 1
-        nxt = [x for x in kr.index if x > d]
-        gap = None
-        if nxt and d in kr.index:
-            gap = float(kr[nxt[0]]) / float(kr[d]) - 1
+        gap = nxt_close = None
+        nxt = [x for x in kr_c.index if x > d]
+        if nxt and d in kr_c.index:
+            n0 = nxt[0]
+            # 缺口护栏：跨了太多日历日说明中间有数据缺失，
+            # 那不是"次日跳空"而是几周的累计涨幅
+            if (dt.date.fromisoformat(n0) - dt.date.fromisoformat(d)).days <= 5:
+                nxt_close = float(kr_c[n0]) / float(kr_c[d]) - 1
+                if n0 in kr_o.index:
+                    # 真·开盘跳空。用次日收盘会把次日一整天的行情算进来——
+                    # 实测 6 天样本里有 3 天两者符号相反。
+                    gap = float(kr_o[n0]) / float(kr_c[d]) - 1
         out.append({"date": str(d), "drift": round(drift * 100, 3),
-                    "next_gap": round(gap * 100, 3) if gap is not None else None})
+                    "next_gap": round(gap * 100, 3) if gap is not None else None,
+                    "next_close": round(nxt_close * 100, 3) if nxt_close is not None else None})
     return out
 
 
@@ -190,8 +203,9 @@ def build(w: pd.DataFrame, ticks: pd.DataFrame, full: bool,
             latest[key] = str(v) if isinstance(v, str) else round(float(v), 6)
     d["latest"] = latest
 
-    # 统计只用双开时段：其余时段总有一条腿是冻结的 ffill 值
-    both = w[w.regime == "both"] if "regime" in w.columns else w
+    # 统计只用"双开且两腿都有新鲜观测"：其余时段总有一条腿是冻结的 ffill 值，
+    # 港股公众假期还会伪装成 both（FX 是 24h 源，照样产行）
+    both = w[A.both_live_mask(w)]
     stats = {}
     for k in BASIS_KEYS:
         col = f"basis_{k}"
@@ -255,6 +269,7 @@ def run_long() -> str:
     lw = w.resample(LONG_RULE).last().dropna(how="all")
     _BETA_LONG = A.regress_beta(lw, regime="both")
     _BETA_LONG["window_days"] = LONG_D
+    _BETA_LONG["min_days_for_fx"] = A.MIN_DAYS_FOR_FX
     n = write(build(lw, ticks, False, refs), "data_long.json")
     return f"data_long {len(lw)}pt/{n // 1024}KB"
 

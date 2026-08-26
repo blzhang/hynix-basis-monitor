@@ -254,3 +254,188 @@ def test_load_live_age表稀疏时不崩(tmp_path):
     assert w["mid_7709"].notna().all()
     assert "hynix_age_raw" in w.columns
     assert w["hynix_age_raw"].notna().sum() == 2      # 只有 i=0,6 两格有
+
+
+# ================================================== derive() 端到端口径测试
+# 审核指出 derive() 是全项目最核心的函数却零覆盖。以下用构造数据钉死口径。
+
+def _mkframe(times, mid, hynix, usdkrw=1400.0, usdhkd=7.84):
+    idx = _idx(*times)
+    return pd.DataFrame({"mid_7709": mid, "hynix_krw": hynix,
+                         "usdkrw": [usdkrw] * len(idx),
+                         "usdhkd": [usdhkd] * len(idx),
+                         "origin": ["live"] * len(idx)}, index=idx)
+
+
+def _mkrefs(rows):
+    return pd.DataFrame(rows, columns=["trade_date", "symbol", "ref_kind", "value"])
+
+
+def test_derive_完美2倍跟踪时basis为零():
+    w = _mkframe(["2026-08-26 10:00", "2026-08-26 11:00"],
+                 mid=[37.24 * 1.04, 37.24 * 1.08],
+                 hynix=[1_678_000 * 1.02, 1_678_000 * 1.04])
+    refs = _mkrefs([
+        ("2026-08-25", "7709.HK", "hk_at_krx_close", 37.24),
+        ("2026-08-25", "7709.HK", "hkex_close", 37.24),
+        ("2026-08-25", "000660.KS", "krx_close", 1_678_000),
+    ])
+    out = A.derive(w, refs)
+    assert out["basis_K_krw"].abs().max() < 1e-6
+    assert out["r_7709_K"].iloc[0] == pytest.approx(0.04)
+    assert out["r_hynix_krw_K"].iloc[0] == pytest.approx(0.02)
+
+
+def test_derive_跟踪不足体现为负basis():
+    w = _mkframe(["2026-08-26 10:00"], mid=[37.24 * 1.0390],
+                 hynix=[1_678_000 * 1.02])
+    refs = _mkrefs([("2026-08-25", "7709.HK", "hk_at_krx_close", 37.24),
+                    ("2026-08-25", "000660.KS", "krx_close", 1_678_000)])
+    out = A.derive(w, refs)
+    assert out["basis_K_krw"].iloc[0] == pytest.approx(-10.0, abs=1e-6)
+
+
+def test_derive_汇率恒等式在真实管线上成立():
+    """spec 的核心恒等式，之前只在 report() 里打印、从未被断言过。
+
+    窗口必须覆盖锚定日：锚点汇率取的是锚定日 14:30 HKT 那一刻的值，
+    窗口不含那天时 ref_fx_K 全 NaN（宁可缺值不给错值），
+    生产上由 export_web.LOAD_PAD_H 保证窗口够宽。
+    """
+    times = ["2026-08-25 14:29",                       # 锚定日，供锚点汇率
+             "2026-08-26 10:00", "2026-08-26 11:00", "2026-08-26 13:30"]
+    w = _mkframe(times, mid=[37.24, 38.0, 38.5, 39.0],
+                 hynix=[1_678_000, 1_700_000, 1_720_000, 1_690_000])
+    # 让汇率随时间变，否则 r_fx 恒为 0 测不出东西
+    w["usdkrw"] = [1400.0, 1400.0, 1395.0, 1410.0]
+    refs = _mkrefs([("2026-08-25", "7709.HK", "hk_at_krx_close", 37.24),
+                    ("2026-08-25", "000660.KS", "krx_close", 1_678_000)])
+    out = A.derive(w, refs)
+    resid = out["fx_resid"].dropna()
+    assert len(resid) == 3                              # 锚定日那行自身无锚点
+    assert resid.abs().max() < 1e-9
+    assert out["r_fx"].abs().max() > 0                  # 汇率确实动了
+
+
+def test_derive_口径O的恒等式同样成立():
+    """口径 O 此前完全没有自检。"""
+    times = ["2026-08-25 14:29", "2026-08-26 10:00", "2026-08-26 11:00"]
+    w = _mkframe(times, mid=[37.16, 38.0, 38.5],
+                 hynix=[1_678_000, 1_700_000, 1_720_000])
+    w["usdkrw"] = [1400.0, 1400.0, 1395.0]
+    refs = _mkrefs([("2026-08-25", "7709.HK", "hkex_close", 37.16),
+                    ("2026-08-25", "000660.KS", "krx_close", 1_678_000)])
+    out = A.derive(w, refs)
+    r = A.fx_identity_residual(out["basis_O_krw"], out["basis_O_hkd"],
+                               out["fx_krwhkd"] / out["ref_fx_O"] - 1,
+                               out["r_hynix_krw_O"])
+    assert r.dropna().abs().max() < 1e-9
+
+
+def test_derive_裸奔段锚点滚到当天_r_hynix恒为零():
+    """14:30 之后正股已收盘，basis 应恰好等于 7709 自 14:30 起的漂移。"""
+    w = _mkframe(["2026-08-26 14:30", "2026-08-26 15:00"],
+                 mid=[38.10, 38.10 * 1.02], hynix=[1_702_000, 1_702_000])
+    refs = _mkrefs([
+        ("2026-08-25", "7709.HK", "hk_at_krx_close", 37.24),
+        ("2026-08-25", "000660.KS", "krx_close", 1_678_000),
+        ("2026-08-26", "7709.HK", "hk_at_krx_close", 38.10),
+        ("2026-08-26", "000660.KS", "krx_close", 1_702_000),
+    ])
+    out = A.derive(w, refs)
+    assert list(out["anchor_K"]) == ["2026-08-26", "2026-08-26"]
+    assert out["r_hynix_krw_K"].abs().max() < 1e-12
+    assert out["basis_K_krw"].iloc[1] == pytest.approx(1e4 * 0.02, abs=1e-6)
+
+
+def test_derive_当日锚点缺失时从窗口内自推():
+    """回补每晚才跑，14:30–16:00 的裸奔窗口里 daily_ref 还没有今天的锚点。
+    退回昨天会让 basis 静默变成两日累计（实测差 74bps）。"""
+    w = _mkframe(["2026-08-26 14:29", "2026-08-26 15:00"],
+                 mid=[38.10, 38.86], hynix=[1_702_000, 1_702_000])
+    refs = _mkrefs([                      # 只有昨天的锚点
+        ("2026-08-25", "7709.HK", "hk_at_krx_close", 37.24),
+        ("2026-08-25", "000660.KS", "krx_close", 1_678_000),
+    ])
+    out = A.derive(w, refs)
+    # 15:00 那行的锚点应是今天（从 14:29 的价自推出来），不是昨天
+    assert out["anchor_K"].iloc[1] == "2026-08-26"
+    assert out["ref_7709_K"].iloc[1] == pytest.approx(38.10)
+    assert out["basis_K_krw"].iloc[1] == pytest.approx(1e4 * (38.86 / 38.10 - 1),
+                                                      abs=1e-6)
+
+
+def test_both_live排除假日冻结价():
+    """港股公众假期当天 FX 是 24h 源照样产行，7709 的价被 ffill 冻结，
+    regime_of 只按星期几排除周末 → 整天被当成双开进 β 回归。
+    实测一个假日能把 β₁ 从 1.981 拉到 1.845。"""
+    times = ["2026-08-26 10:00", "2026-08-26 10:20", "2026-08-26 10:40"]
+    idx = _idx(*times)
+    w = pd.DataFrame({
+        "mid_7709": [38.0, None, None],        # 只有第一行是真观测
+        "hynix_krw": [1_700_000, 1_701_000, 1_702_000],
+        "usdkrw": [1400.0] * 3, "usdhkd": [7.84] * 3,
+        "origin": ["live"] * 3,
+    }, index=idx)
+    refs = _mkrefs([("2026-08-25", "7709.HK", "hk_at_krx_close", 37.24),
+                    ("2026-08-25", "000660.KS", "krx_close", 1_678_000)])
+    out = A.derive(w, refs)
+    assert list(out["regime"]) == ["both"] * 3          # regime 认不出假日
+    m = A.both_live_mask(out)
+    assert list(m) == [True, False, False]              # both_live 认得出
+
+
+def test_口径O的汇率锚点对齐到KRX收盘而非HK收盘():
+    """口径 O 的正股腿用 KRX 14:30 收盘，汇率锚点必须同刻。
+    用 HK 16:00 的汇率会错配 1.5 小时，实测平移 ±58bps。"""
+    times = ["2026-08-25 14:29", "2026-08-25 16:00", "2026-08-26 10:00"]
+    w = _mkframe(times, mid=[37.0, 37.16, 38.0],
+                 hynix=[1_678_000, 1_678_000, 1_700_000])
+    w["usdkrw"] = [1400.0, 1450.0, 1400.0]     # 14:30 与 16:00 汇率差很多
+    refs = _mkrefs([("2026-08-25", "7709.HK", "hkex_close", 37.16),
+                    ("2026-08-25", "000660.KS", "krx_close", 1_678_000)])
+    out = A.derive(w, refs)
+    fx_at_1430 = 7.84 / 1400.0
+    assert out["ref_fx_O"].iloc[-1] == pytest.approx(fx_at_1430)
+
+
+def test_聚类标准误远大于iid标准误():
+    """日内残差强自相关（实测 lag-1≈0.96）。把上千个点当独立样本
+    会把标准误压到真实值的 1/5 —— 而页面的"是否对冲汇率"结论直接建立在它上面。"""
+    rng = np.random.default_rng(11)
+    frames = []
+    for d in range(6):                       # 6 个交易日，与真实窗口一致
+        idx = pd.date_range(f"2026-08-{18+d} 09:30", periods=200, freq="1min",
+                            tz=HKT)
+        r_krw = rng.normal(0, 0.01, 200)
+        # 日内 r_fx 几乎不动、跨日才跳：这正是 β₂ 不可识别的成因
+        r_fx = np.full(200, rng.normal(0, 0.004)) + rng.normal(0, 1e-5, 200)
+        shock = rng.normal(0, 0.002)         # 每日一个持续性冲击 → 残差自相关
+        frames.append(pd.DataFrame(
+            {"r_7709_K": 2 * r_krw + shock, "r_hynix_krw_K": r_krw, "r_fx": r_fx},
+            index=idx))
+    w = pd.concat(frames)
+    out = A.regress_beta(w, regime=None)
+    assert out["n_days"] == 6
+    assert out["fx_identified"] is False          # 6 天不足以判断汇率敞口
+    # 聚类 σ 必须显著大于把 1200 点当独立样本时的 σ
+    iid_se2 = out["se_beta2"]
+    single = A.regress_beta(w.reset_index(drop=True), regime=None)
+    assert iid_se2 > single["se_beta2"] * 3
+
+
+def test_交易日足够时才判定汇率敞口():
+    rng = np.random.default_rng(12)
+    frames = []
+    for d in range(1, 26):                   # 25 个交易日 > MIN_DAYS_FOR_FX
+        idx = pd.date_range(f"2026-06-{d:02d} 09:30", periods=60, freq="1min",
+                            tz=HKT)
+        r_krw = rng.normal(0, 0.01, 60)
+        r_fx = np.full(60, rng.normal(0, 0.004))
+        frames.append(pd.DataFrame(
+            {"r_7709_K": 2 * r_krw, "r_hynix_krw_K": r_krw, "r_fx": r_fx},
+            index=idx))
+    out = A.regress_beta(pd.concat(frames), regime=None)
+    assert out["n_days"] == 25
+    assert out["fx_identified"] is True
+    assert abs(out["beta2"]) < 2 * out["se_beta2"]     # 真值 0，应判为已对冲

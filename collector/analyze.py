@@ -39,6 +39,10 @@ KRX_CLOSE_MIN = 14 * 60 + 30
 HK_OPEN_MIN, HK_LUNCH_MIN, HK_PM_MIN, HK_CLOSE_MIN = 9 * 60 + 30, 12 * 60, 13 * 60, 16 * 60
 KRX_OPEN_MIN = 8 * 60      # 09:00 KST
 
+# β₂（汇率敞口）只由跨日变异识别，交易日少于这个数就不下结论。
+# 20 个交易日约一个月，是 6 个日聚类下 CR1 标准误开始有意义的量级。
+MIN_DAYS_FOR_FX = 20
+
 # 页面默认用来画成本带的名义金额档位（HKD）
 NOTIONAL_TIERS = [100_000, 500_000, 1_000_000, 5_000_000]
 
@@ -73,11 +77,13 @@ def regress_beta(w: pd.DataFrame, regime: str | None = "both") -> dict:
     """
     cols = ["r_7709_K", "r_hynix_krw_K", "r_fx"]
     none = {"alpha": None, "beta1": None, "beta2": None, "r2": None, "n": 0,
-            "se_alpha": None, "se_beta1": None, "se_beta2": None}
+            "se_alpha": None, "se_beta1": None, "se_beta2": None,
+            "n_days": 0, "fx_identified": False}
     if not set(cols) <= set(w.columns):
         return none
     if regime is not None and "regime" in w.columns:
-        w = w[w.regime == regime]
+        # 用 both_live 而不是裸 regime：假日的冻结价会把 β₁ 拉低 7%
+        w = w[both_live_mask(w)] if regime == "both" else w[w.regime == regime]
     d = w[cols].replace([np.inf, -np.inf], np.nan).dropna()
     if len(d) < 10:
         return {**none, "n": int(len(d))}
@@ -89,19 +95,47 @@ def regress_beta(w: pd.DataFrame, regime: str | None = "both") -> dict:
     rss = float((resid ** 2).sum())
     r2 = 1 - rss / ss_tot if ss_tot > 0 else None
 
-    # 标准误。没有它就没法判断 β₂ 是"真的等于 0"还是"根本估不准"——
-    # 实测 8 小时窗口 r_fx 几乎不动，β₂ 点估计会乱跳到 0.5，
-    # 而 14 天窗口是 0.003。只报点估计会让结论随时间范围翻转。
+    # 标准误必须**按交易日聚类**，不能用 OLS 的 iid 公式。
+    #
+    # 两个理由，都是实测出来的：
+    #   1. 日内残差强自相关（lag-1 ≈ 0.96），把 1400 个点当独立样本
+    #      会把标准误压到真实值的 1/5
+    #   2. r_fx 的变异 96% 来自跨日（跨日 σ=35bps vs 日内 11.8bps），
+    #      所以 β₂ 的有效样本量是**交易日数**而不是数据点数。
+    #      14 天窗口只有 6 个交易日 —— 这个量级下 β₂ 根本不可识别。
+    #      实测：仅仅把日锚点修正一分钟，β₂ 就从 +0.03 跳到 +0.63。
+    #
+    # 聚类稳健（CR1）：V = (X'X)⁻¹ [Σ_g X_g'u_g u_g'X_g] (X'X)⁻¹ · G/(G-1) · (n-1)/(n-k)
     se = [None, None, None]
-    dof = len(d) - X.shape[1]
-    if dof > 0:
+    day = pd.Index(d.index.tz_convert(HKT).strftime("%Y-%m-%d")) \
+        if isinstance(d.index, pd.DatetimeIndex) else pd.Index(["_"] * len(d))
+    n_days = int(day.nunique())
+    k = X.shape[1]
+    if len(d) > k:
         try:
-            cov = np.linalg.inv(X.T @ X) * (rss / dof)
+            XtX_inv = np.linalg.inv(X.T @ X)
+            if n_days >= 2:
+                meat = np.zeros((k, k))
+                for g in day.unique():
+                    m = np.asarray(day == g)
+                    Xg, ug = X[m], resid[m]
+                    sc = Xg.T @ ug
+                    meat += np.outer(sc, sc)
+                adj = (n_days / (n_days - 1)) * ((len(d) - 1) / (len(d) - k))
+                cov = XtX_inv @ meat @ XtX_inv * adj
+            else:
+                # 没有日期信息（构造数据/单日窗口）时退回经典 iid 公式。
+                # 它会低估真实不确定度，所以 fx_identified 仍然是 False。
+                cov = XtX_inv * (rss / (len(d) - k))
             se = [float(np.sqrt(max(v, 0))) for v in np.diag(cov)]
         except np.linalg.LinAlgError:
             pass
+
+    # β₂ 只有跨日变异能识别。交易日太少时不下结论，而不是给个自信的错数。
+    fx_identified = bool(n_days >= MIN_DAYS_FOR_FX and se[2])
     return {"alpha": float(coef[0]), "beta1": float(coef[1]),
             "beta2": float(coef[2]), "r2": r2, "n": int(len(d)),
+            "n_days": n_days, "fx_identified": fx_identified,
             "se_alpha": se[0], "se_beta1": se[1], "se_beta2": se[2]}
 
 
@@ -221,6 +255,26 @@ def _at_time_of_day(s: pd.Series, minute_of_day: int) -> pd.Series:
     return sub.groupby(day[mask]).last()
 
 
+# 两条腿都必须在这个时限内有过真观测，该行才算"双开且两边都活着"。
+# 覆盖 HK 午休（60 分钟）之外的正常缺格，但认得出整天冻结的公众假期。
+MAX_OBS_STALE_SEC = 15 * 60
+
+
+def both_live_mask(w: pd.DataFrame) -> pd.Series:
+    """双开时段，且两条腿都有新鲜观测。统计与 β 回归只用这批行。
+
+    只靠 regime=='both' 不够：港股公众假期当天 FX（24h 源）照样产行，
+    7709 的价被 ffill 冻结成常数却仍被标成 both。
+    """
+    if "regime" not in w.columns:
+        return pd.Series(True, index=w.index)
+    m = w.regime == "both"
+    for c in ("stale_7709_sec", "stale_hynix_sec"):
+        if c in w.columns:
+            m &= w[c] <= MAX_OBS_STALE_SEC
+    return m
+
+
 def tradeable_mask(w: pd.DataFrame) -> pd.Series:
     """至少有一个市场在交易的时刻。
 
@@ -230,6 +284,35 @@ def tradeable_mask(w: pd.DataFrame) -> pd.Series:
     if "regime" not in w.columns:
         return pd.Series(True, index=w.index)
     return w.regime != "closed"
+
+
+def observed_stale_seconds(s: pd.Series) -> pd.Series:
+    """距上一次**真观测**过去了多少秒（在 ffill 之前调用）。
+
+    与 stale_seconds 的区别：那个量的是"值没变多久"，这个量的是
+    "多久没拿到新数据"。港股假期里前者可能是 0（因为根本没有新行），
+    后者会一路涨——这才是判断该行能不能进统计的依据。
+    """
+    t = pd.Series(s.index.map(pd.Timestamp.timestamp), index=s.index)
+    seen = t.where(s.notna()).ffill()
+    return (t - seen).fillna(np.inf)
+
+
+def _extend_anchor(ref: pd.Series, px: pd.Series | None,
+                   idx: pd.DatetimeIndex) -> pd.Series:
+    """daily_ref 缺某日锚点时，用窗口内数据在 14:30 HKT 处补出来。
+
+    daily_ref 优先——它来自官方日线，比盘中推导权威。
+    """
+    if px is None or px.empty:
+        return ref
+    derived = _at_time_of_day(px.dropna(), KRX_CLOSE_MIN)
+    if derived.empty:
+        return ref
+    missing = derived.index.difference(ref.index)
+    if not len(missing):
+        return ref
+    return pd.concat([ref, derived.loc[missing]]).sort_index()
 
 
 def clip_age(s: pd.Series) -> pd.Series:
@@ -273,8 +356,14 @@ def load_live(db: str, since: str | None = None) -> tuple[pd.DataFrame, pd.DataF
         q += " WHERE slot_ts >= ?"
         params.append(int(pd.Timestamp(since, tz="UTC").timestamp()))
     snap = pd.read_sql_query(q, conn, params=params)
-    ticks = pd.read_sql_query(
-        "SELECT ts, bid, ask, bid_vol, ask_vol FROM book_ticks", conn)
+    # book_ticks 只用于报数量。7709 盘口极活（实测 10 分钟 1000+ 笔），
+    # 全表扫描会随时间线性拖慢每 10 秒一轮的导出器。
+    tq = "SELECT ts, bid, ask, bid_vol, ask_vol FROM book_ticks"
+    tp: list = []
+    if since:
+        tq += " WHERE ts >= ?"
+        tp.append(float(pd.Timestamp(since, tz="UTC").timestamp()))
+    ticks = pd.read_sql_query(tq, conn, params=tp)
     conn.close()
     if snap.empty:
         return pd.DataFrame(), ticks
@@ -391,6 +480,14 @@ def derive(w: pd.DataFrame, refs: pd.DataFrame,
         return w
     w = w.copy()
 
+    # ffill 之前先记下哪些行是**真观测**。港股公众假期当天，FX（24h 源）
+    # 照样每分钟产生一行，ffill 会把 7709 的价冻结成常数，而 regime_of
+    # 只按星期几排除周末，于是整个假日被当成"双开"进了统计与 β 回归。
+    # 实测一个假日就能把 β₁ 从 1.981 拉到 1.845，而 β₁ 是 README 的头号结论。
+    for src, out in (("mid_7709", "stale_7709_sec"), ("hynix_krw", "stale_hynix_sec")):
+        if src in w.columns:
+            w[out] = observed_stale_seconds(w[src])
+
     # 慢变量前向填充。FX 是日频/分钟频源，7709 昨收是常量，
     # 对它们 ffill 是正确语义而不是掩盖缺失。
     for c in ("usdkrw", "usdhkd", "prev_7709_hkex", "hynix_prev_krw"):
@@ -429,6 +526,14 @@ def derive(w: pd.DataFrame, refs: pd.DataFrame,
     hk_o = ref_series("7709.HK", "hkex_close")
     kr_c = ref_series("000660.KS", "krx_close")
 
+    # 当天韩国已收盘、但夜里的回补还没跑时，daily_ref 里没有今天的锚点，
+    # korea_anchor_date 会退回昨天（1 天 < 5 天护栏，不报警），
+    # 于是裸奔段的 basis 从"当天 14:30 起的漂移"静默变成"两日累计"，
+    # 实测差 74 bps —— 而裸奔段正是本项目最重要的观测对象。
+    # 所以窗口内数据能自己算出锚点时就补上，daily_ref 优先。
+    hk_k = _extend_anchor(hk_k, w.get("mid_7709"), w.index)
+    kr_c = _extend_anchor(kr_c, w.get("hynix_krw"), w.index)
+
     # --- 口径 K：韩国日对齐。锚日由 korea_anchor_date 决定
     common = sorted(set(hk_k.index) & set(kr_c.index))
     if common:
@@ -464,8 +569,14 @@ def derive(w: pd.DataFrame, refs: pd.DataFrame,
             fx_at_krx = _at_time_of_day(w["fx_krwhkd"], KRX_CLOSE_MIN)
             w["ref_fx_K"] = [fx_at_krx.get(a) if a else np.nan
                              for a in w["anchor_K"]]
-        fx_at_hk_close = _at_time_of_day(w["fx_krwhkd"], HK_CLOSE_MIN)
-        w["ref_fx_O"] = prev_by_day(fx_at_hk_close)
+        # 口径 O 的正股腿用 KRX 14:30 收盘，汇率锚点必须对齐到同一时刻，
+        # 用 HK 16:00 的汇率会错配 1.5 小时（实测平移 ±58bps）。
+        # 并且只取真实韩国交易日：prev_by_day 按日历日回退，
+        # 而 w 里有周末行（FX 是 24h 源），周一会取到周六的汇率（−37.9bps）。
+        fx_at_krx = _at_time_of_day(w["fx_krwhkd"], KRX_CLOSE_MIN)
+        if len(kr_c):
+            fx_at_krx = fx_at_krx[fx_at_krx.index.isin(kr_c.index)]
+        w["ref_fx_O"] = prev_by_day(fx_at_krx)
 
     for tag in ("K", "O"):
         rp, rh = f"ref_7709_{tag}", f"ref_hynix_{tag}"
@@ -545,8 +656,8 @@ def report(db: str = DB_PATH, since: str | None = None,
         print("\n【数据来源】" + "  ".join(f"{k}={v}" for k, v in oc.items())
               + "   （yahoo=回补，live=自采，两者分辨率与价格类型不同）")
 
-    both = w[w.regime == "both"] if "regime" in w.columns else w
-    print(f"\n【1. 四条 basis (bps)】杠杆={LEVERAGE}，仅双开时段 n={len(both)}")
+    both = w[both_live_mask(w)]
+    print(f"\n【1. 四条 basis (bps)】杠杆={LEVERAGE}，仅双开且两腿新鲜 n={len(both)}")
     print("  （非双开时段总有一条腿是冻结值，单列在第 3 节）")
     for tag, tl in (("K", "韩国日对齐"), ("O", "各自官方昨收")):
         for ccy, cl in (("krw", "KRW口径"), ("hkd", "HKD口径")):
@@ -568,14 +679,20 @@ def report(db: str = DB_PATH, since: str | None = None,
         print(f"  n={b['n']}  α={b['alpha']:+.5f}  β₁={b['beta1']:.3f}  "
               f"β₂={b['beta2']:+.3f}  R²={b['r2']:.4f}")
         print(f"  → 杠杆倍数实测 {b['beta1']:.2f}（名义 {LEVERAGE}）")
-        se2 = b.get("se_beta2")
-        if se2:
-            print(f"  → 杠杆 β₁ = {b['beta1']:.3f} ± {b['se_beta1']:.3f} (1σ)")
+        se1, se2 = b.get("se_beta1"), b.get("se_beta2")
+        print(f"  标准误按交易日聚类（G={b['n_days']} 天，日内残差 lag-1 自相关 ≈0.96）")
+        if se1:
+            print(f"  → 杠杆 β₁ = {b['beta1']:.3f} ± {se1:.3f} (1σ)")
+        if not b.get("fx_identified"):
+            print(f"  → 汇率 β₂ = {b['beta2']:+.3f}"
+                  + (f" ± {se2:.3f}" if se2 else "")
+                  + f"：**不可识别**，只有 {b['n_days']} 个交易日")
+            print(f"     r_fx 的变异几乎全部来自跨日，有效样本量是交易日数而非数据点数。")
+            print(f"     需要至少 {MIN_DAYS_FOR_FX} 个交易日才谈得上判断汇率是否对冲。")
+        elif se2:
             print(f"  → 汇率 β₂ = {b['beta2']:+.3f} ± {se2:.3f} (1σ)：" + (
                 "与 0 无显著差异 → 产品对冲了汇率" if abs(b["beta2"]) < 2 * se2
                 else "显著非零 → 存在裸汇率敞口"))
-        else:
-            print(f"  → 汇率敞口 β₂={b['beta2']:+.3f}（标准误不可得，勿据此下结论）")
 
     if "regime" in w.columns and "basis_K_krw" in w.columns:
         print("\n【3. 按时段分组 basis_K_krw (bps)】两条腿交易日错位 1.5h")

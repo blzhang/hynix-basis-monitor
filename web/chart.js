@@ -47,13 +47,27 @@ function niceTicks(lo, hi, n) {
   return out;
 }
 
-function fmtTime(ts, spanSec) {
+// 全站时间一律按香港时间显示。regime 底纹、锚点、14:30 交接都是服务端
+// 按 HKT 算好的；若这里用浏览器本地时区，非 HKT 用户看到的底纹和轴标签会错位。
+export const HKT_TZ = 'Asia/Hong_Kong';
+const _fmt = (opts) => new Intl.DateTimeFormat('zh-CN',
+  { timeZone: HKT_TZ, hour12: false, ...opts });
+const _hm = _fmt({ hour: '2-digit', minute: '2-digit' });
+const _md = _fmt({ month: '2-digit', day: '2-digit' });
+const _full = _fmt({ year: 'numeric', month: '2-digit', day: '2-digit',
+                     hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+export function fmtHKT(ts, kind) {
   const d = new Date(ts * 1000);
-  const p = (n) => String(n).padStart(2, '0');
+  if (kind === 'md') return _md.format(d);
+  if (kind === 'full') return _full.format(d);
+  return _hm.format(d);
+}
+
+function fmtTime(ts, spanSec) {
   // 跨度超过 2 天时给日期，否则给时分。X 轴必须按真实时间映射而不是索引——
   // 采样频率变化或有采集缺口时，索引等距会把时间轴压扭。
-  if (spanSec > 2 * 86400) return `${p(d.getMonth() + 1)}/${p(d.getDate())}`;
-  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return fmtHKT(ts, spanSec > 2 * 86400 ? 'md' : 'hm');
 }
 
 // 时段底纹配色：hk_solo 是正股收盘后 7709 独自裸奔的 1.5 小时
@@ -179,6 +193,9 @@ export function drawLine(host, cfg) {
   // 曲线：null 断线不连；来源切换处断开另起一段，回补段画虚线
   for (const s of series) {
     let d = '', pen = false, mode = null;
+    // 必须同时重置 mode：否则 null 缺口之后紧跟来源切换时，
+    // 会走进"先连到当前点"的分支而 d 还是空串，拼出以 L 开头的 path。
+    // SVG 规范要求 path 必须以 moveto 开头，整条 path 会不渲染。
     const flush = () => {
       if (d) {
         g.push(`<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.6"`
@@ -187,11 +204,12 @@ export function drawLine(host, cfg) {
           + (mode ? ' opacity="0.85"' : '') + '/>');
       }
       d = '';
+      mode = null;
     };
     for (let i = 0; i < t.length; i++) {
       const v = s.data[i];
       if (v == null || !isFinite(v)) { flush(); pen = false; continue; }
-      if (mode !== null && isBackfill[i] !== mode) {
+      if (pen && mode !== null && isBackfill[i] !== mode) {
         // 来源切换：先把上一段连到当前点，保证曲线不断口，再起新段
         d += `L${X(t[i]).toFixed(1)},${Y(v).toFixed(1)}`;
         flush();
@@ -240,10 +258,7 @@ function bindTooltip(host, ctx) {
     cursor.setAttribute('x1', x); cursor.setAttribute('x2', x);
     cursor.setAttribute('opacity', '0.5');
 
-    const dt = new Date(ctx.t[best] * 1000);
-    const p = (n) => String(n).padStart(2, '0');
-    let html = `<div class="tt">${dt.getFullYear()}-${p(dt.getMonth() + 1)}-`
-      + `${p(dt.getDate())} ${p(dt.getHours())}:${p(dt.getMinutes())}:${p(dt.getSeconds())}</div>`;
+    let html = `<div class="tt">${fmtHKT(ctx.t[best], 'full')} HKT</div>`;
     for (const s of ctx.series) {
       const v = s.data[best];
       html += `<div class="tr"><i style="background:${s.color}"></i>${esc(s.label)}`
@@ -273,11 +288,16 @@ function bindTooltip(host, ctx) {
     if (e.pointerType === 'touch' && e.buttons === 0) return;
     clearTimeout(hideTimer); show(e);
   });
-  svg.addEventListener('pointerleave', hide);
+  // 触屏上 pointerup 之后规范要求立即派发 pointerleave（touch pointer 被销毁），
+  // 所以 leave 里不能无条件 hide，否则抬手就消失，2.5 秒延时根本没机会生效。
+  svg.addEventListener('pointerleave', (e) => {
+    if (e.pointerType === 'touch') return;
+    hide();
+  });
   svg.addEventListener('pointerup', (e) => {
-    // 触屏抬手后延时消失，让用户来得及看数
     if (e.pointerType === 'touch') hideTimer = setTimeout(hide, 2500);
   });
+  svg.addEventListener('pointercancel', hide);
 }
 
 /** 散点图：裸奔段漂移 vs 次日韩国跳空，含 OLS 回归线。 */
